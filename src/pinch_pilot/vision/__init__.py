@@ -1,6 +1,6 @@
 """Camera, MediaPipe detection and canonical geometry (optional vision extra)."""
 
-from .camera import CameraFrame, OpenCVCamera
+from .camera import CameraFrame, CameraReadTimeout, OpenCVCamera
 from .debug import HAND_CONNECTIONS, draw_hand_frame
 from .detector import MediaPipeHandDetector
 from .geometry import (
@@ -15,6 +15,7 @@ from .geometry import (
 
 __all__ = [
     "CameraFrame",
+    "CameraReadTimeout",
     "OpenCVCamera",
     "MediaPipeHandDetector",
     "PalmNormalizer",

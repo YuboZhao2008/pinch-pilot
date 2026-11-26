@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import cv2
@@ -13,14 +14,19 @@ from .core.config import AppConfig
 from .core.performance import PerformanceMonitor
 from .core.types import HandFrame, LandmarkIndex
 from .runner import _cleanup, _validate_stream, _vision_resources
-from .vision import CameraFrame, draw_hand_frame
+from .vision import CameraFrame, CameraReadTimeout, draw_hand_frame
 
 if TYPE_CHECKING:
     from .cursor_tracking import CursorTracker
+    from .vision import OpenCVCamera
+    from .windows_mouse import WindowsMouse
 
 LOGGER = logging.getLogger(__name__)
 WINDOW = "Pinch Pilot - Desktop Cursor"
 _PREVIEW_INTERVAL_S = 1 / 15
+_CAPTURE_POLL_S = 0.02
+_FIRST_FRAME_WAIT_S = 2.0
+_STALE_FRAME_WAIT_S = 0.25
 
 
 def _window_visible() -> bool:
@@ -90,6 +96,28 @@ def _preview(
     return key not in (27, ord("q")) and _window_visible()
 
 
+def _wait_for_interactive_frame(
+    camera: OpenCVCamera, mouse: WindowsMouse, deadline: float
+) -> CameraFrame | None:
+    """Poll Escape while the capture thread owns and may block inside USB read."""
+    while not mouse.emergency_stop_requested():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            frame = camera.read(timeout_s=min(_CAPTURE_POLL_S, remaining))
+        except CameraReadTimeout:
+            continue
+        # A frame arriving after the deadline cannot re-arm or press the mouse.
+        if monotonic() < deadline:
+            return frame
+        break
+    else:
+        return None
+    LOGGER.warning("Camera frames timed out; stopping desktop input")
+    return None
+
+
 def run_cursor(
     config: AppConfig,
     *,
@@ -157,11 +185,22 @@ def run_cursor(
             # Release before waiting for lookup or camera shutdown, even on errors.
             resources.callback(mouse.release)
         camera.open()
+        deadline = monotonic() + _FIRST_FRAME_WAIT_S
         count = 0
         while max_frames is None or count < max_frames:
             with performance.frame() if performance is not None else nullcontext():
                 with performance.stage("capture") if performance is not None else nullcontext():
-                    captured = camera.read()
+                    captured = (
+                        _wait_for_interactive_frame(camera, mouse, deadline)
+                        if mouse is not None and latest_frame
+                        else camera.read()
+                    )
+                if captured is None:
+                    if performance is not None:
+                        performance.discard_frame()
+                    # The input callback runs before waiting on native camera teardown.
+                    break
+                deadline = monotonic() + _STALE_FRAME_WAIT_S
                 with performance.stage("detection") if performance is not None else nullcontext():
                     frame = detector.detect(captured.image, captured.context)
                 hand = frame.hands[0] if len(frame.hands) == 1 else None

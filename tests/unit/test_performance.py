@@ -68,3 +68,18 @@ def test_empty_report_and_invalid_scopes() -> None:
         pass
     with pytest.raises(ValueError), monitor.stage("frame"):
         pass
+
+
+def test_cancelled_wait_does_not_advance_frame_or_warmup() -> None:
+    monitor = PerformanceMonitor(warmup_frames=1)
+    with monitor.frame(), monitor.stage("capture"):
+        monitor.discard_frame()
+    with monitor.frame():
+        pass  # actual warmup frame
+    assert monitor.report()["retained_frames"] == 0
+    assert monitor.report()["failed_frames"] == 0
+    with monitor.frame():
+        pass
+    assert monitor.report()["retained_frames"] == 1
+    with pytest.raises(RuntimeError, match="no active frame"):
+        monitor.discard_frame()

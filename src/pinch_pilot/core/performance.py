@@ -34,6 +34,7 @@ class PerformanceMonitor:
         self._pending: dict[str, int] | None = None
         self._calls: dict[str, int] = {}
         self._attempts = 0
+        self._discard_current = False
         self.measured_frames = 0
         self.failed_frames = 0
         self.metadata: dict[str, object] = {}
@@ -43,6 +44,7 @@ class PerformanceMonitor:
         if self._pending is not None:
             raise RuntimeError("frame scopes must not overlap")
         self._attempts += 1
+        self._discard_current = False
         self._pending, self._calls = {}, {}
         start = self._clock()
         try:
@@ -52,13 +54,21 @@ class PerformanceMonitor:
             raise
         else:
             end = self._clock()
-            if self._attempts > self.warmup_frames:
+            if self._discard_current:
+                self._attempts -= 1
+            elif self._attempts > self.warmup_frames:
                 self._pending["frame"] = end - start
                 self._calls["frame"] = 1
                 self._samples.append((start, end, self._pending, self._calls))
                 self.measured_frames += 1
         finally:
             self._pending = None
+
+    def discard_frame(self) -> None:
+        """Exclude a cancelled wait that delivered no frame from timing and warmup."""
+        if self._pending is None:
+            raise RuntimeError("no active frame to discard")
+        self._discard_current = True
 
     @contextmanager
     def stage(self, name: str) -> Iterator[None]:

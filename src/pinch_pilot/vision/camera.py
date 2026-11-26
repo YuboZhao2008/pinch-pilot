@@ -16,6 +16,10 @@ from pinch_pilot.core.types import FrameContext
 LOGGER = logging.getLogger(__name__)
 
 
+class CameraReadTimeout(TimeoutError):
+    """No latest frame arrived before the caller's wait ended."""
+
+
 def _cleanup_after_failure(action: Callable[[], None]) -> None:
     """Preserve the active failure while still reporting failed native cleanup."""
     try:
@@ -185,18 +189,32 @@ class OpenCVCamera:
                     self._ready = True
                     self._condition.notify_all()
 
-    def read(self) -> CameraFrame:
+    def read(self, *, timeout_s: float | None = None) -> CameraFrame:
+        """Consume a frame, optionally bounding the latest-frame condition wait.
+
+        Timed reads never join the worker. Their caller owns teardown on errors.
+        The timeout cannot cancel a native camera operation.
+        """
+        if timeout_s is not None:
+            if not self.latest_frame:
+                raise ValueError("read timeout requires latest-frame capture")
+            if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s < 0:
+                raise ValueError("read timeout must be finite and nonnegative")
         if self.latest_frame:
             if self._worker is None:
                 raise RuntimeError("camera is not open")
             with self._condition:
-                self._condition.wait_for(
-                    lambda: self._latest is not None or self._error is not None or self._stopping
+                ready = self._condition.wait_for(
+                    lambda: self._latest is not None or self._error is not None or self._stopping,
+                    timeout=timeout_s,
                 )
+                if not ready:
+                    raise CameraReadTimeout("no latest camera frame arrived")
                 error = self._error
                 frame, self._latest = self._latest, None
             if error is not None:
-                _cleanup_after_failure(self.release)
+                if timeout_s is None:
+                    _cleanup_after_failure(self.release)
                 raise error
             if frame is None:
                 raise RuntimeError("camera is not open")

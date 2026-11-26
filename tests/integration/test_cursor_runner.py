@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import cv2
@@ -61,7 +62,8 @@ def test_live_cursor_loop(monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
         def open(self) -> None:
             calls.append("open")
 
-        def read(self) -> CameraFrame:
+        def read(self, *, timeout_s: float | None = None) -> CameraFrame:
+            assert (timeout_s is None) == (stop == "headless")
             if stop == "read_error" and self.count == 1:
                 raise RuntimeError("capture failed")
             context = FrameContext(self.count, self.count / 30, 8, 6)
@@ -157,7 +159,7 @@ def test_live_cursor_loop(monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
         result = cursor_runner.run_cursor(
             AppConfig(), max_frames=3, headless=stop == "headless", button_assist=False
         )
-        assert result == {"limit": 3, "escape": 2, "close": 1, "headless": 3}[stop]
+        assert result == {"limit": 3, "escape": 1, "close": 1, "headless": 3}[stop]
 
     if stop == "headless":
         assert calls == ["open", "track", "track", "track", "camera closed", "detector closed"]
@@ -175,6 +177,138 @@ def test_live_cursor_loop(monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
                 "track",
                 "hold",
             ]
+
+
+@pytest.mark.parametrize("stop", ["stale", "escape", "startup-escape"])
+def test_frame_wait_fails_closed_before_native_capture_teardown(
+    monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """Use the real latest slot and Windows input state, but mock all native resources."""
+    entered_stall = Event()
+    allow_capture_return = Event()
+    capture_released = Event()
+    mouse_pressed = Event()
+    mouse_released = Event()
+    escape = Event()
+    preview_closed = Event()
+    native_flags: list[int] = []
+    errors: list[BaseException] = []
+    counts: list[int] = []
+
+    class Capture:
+        count = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, prop: int, value: float) -> bool:
+            return True
+
+        def get(self, prop: int) -> float:
+            return 0.0
+
+        def getBackendName(self) -> str:
+            return "controlled test"
+
+        def read(self) -> tuple[bool, Image]:
+            self.count += 1
+            if self.count > 1 or stop == "startup-escape":
+                entered_stall.set()
+                assert allow_capture_return.wait(4)
+            return True, np.zeros((6, 8, 3), dtype=np.uint8)
+
+        def release(self) -> None:
+            capture_released.set()
+
+    class Detector:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def detect(self, image: object, context: FrameContext) -> HandFrame:
+            return HandFrame(context, (source_hand(Gesture.OPEN_PALM),))
+
+        def close(self) -> None:
+            pass
+
+    native_mouse = Mock()
+    native_mouse.GetAsyncKeyState.side_effect = lambda key: 0x8000 if escape.is_set() else 0
+
+    def send(count: int, packet: object, size: int) -> int:
+        # The WindowsMouse adapter constructs native packets; no actual DLL is loaded.
+        flags = packet.contents.payload.mouse.dwFlags  # type: ignore[attr-defined]
+        native_flags.append(flags)
+        if flags & 0x0002:
+            mouse_pressed.set()
+        if flags & 0x0004:
+            mouse_released.set()
+        return 1
+
+    native_mouse.SendInput.side_effect = send
+    monkeypatch.setattr(windows_mouse, "_load_user32", lambda: native_mouse)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda index: Capture())
+    monkeypatch.setattr(cv2, "namedWindow", lambda *args: None)
+    monkeypatch.setattr(cv2, "getWindowProperty", lambda *args: 1)
+    monkeypatch.setattr(cv2, "destroyWindow", lambda *args: preview_closed.set())
+    monkeypatch.setattr(vision, "MediaPipeHandDetector", Detector)
+    monkeypatch.setattr(hold_indicator, "HoldIndicator", Mock)
+    monkeypatch.setattr(cursor_runner, "_preview", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        cursor_tracking.CursorTracker, "update", lambda *args, **kwargs: (0.2, 0.7, True)
+    )
+    monkeypatch.setattr(cursor_runner, "_STALE_FRAME_WAIT_S", 0.08 if stop == "stale" else 5.0)
+    monkeypatch.setattr(cursor_runner, "_FIRST_FRAME_WAIT_S", 5.0)
+    performance = PerformanceMonitor(warmup_frames=0)
+
+    def run() -> None:
+        try:
+            counts.append(
+                cursor_runner.run_cursor(AppConfig(), button_assist=False, performance=performance)
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert entered_stall.wait(2)
+        if stop != "startup-escape":
+            assert mouse_pressed.wait(2)
+        if stop in ("escape", "startup-escape"):
+            escape.set()
+        if stop != "startup-escape":
+            assert mouse_released.wait(2), "held input must release while native read is blocked"
+        assert preview_closed.wait(2), "Escape or a stale frame must end the interaction"
+        assert not capture_released.is_set()
+        assert worker.is_alive(), "USB teardown is still independently waiting"
+    finally:
+        # Supply a late frame. The stopped loop must not act on it, even though teardown can finish.
+        allow_capture_return.set()
+        worker.join(2)
+    assert not worker.is_alive()
+    assert not errors
+    assert capture_released.is_set()
+    expected_count = 0 if stop == "startup-escape" else 1
+    assert counts == [expected_count]
+    assert performance.report()["retained_frames"] == expected_count
+    assert performance.report()["failed_frames"] == 0
+    assert [flag & 0x0006 for flag in native_flags] == (
+        [] if stop == "startup-escape" else [0x0002, 0x0004]
+    )
+
+
+def test_desktop_capture_discards_frame_returned_after_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    camera = Mock()
+    mouse = Mock()
+    mouse.emergency_stop_requested.return_value = False
+    clock = iter((0.0, 0.3))
+    monkeypatch.setattr(cursor_runner, "monotonic", lambda: next(clock))
+    camera.read.return_value = CameraFrame(
+        np.zeros((6, 8, 3), dtype=np.uint8), FrameContext(0, 0, 8, 6)
+    )
+    assert cursor_runner._wait_for_interactive_frame(camera, mouse, 0.25) is None
+    camera.read.assert_called_once_with(timeout_s=cursor_runner._CAPTURE_POLL_S)
 
 
 def test_preview_tracks_raw_mirrored_wrist(monkeypatch: pytest.MonkeyPatch) -> None:

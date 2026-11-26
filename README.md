@@ -18,6 +18,12 @@ Calibrate click and scroll pinches at your normal working distance. You can also
 enable `--click-mode dwell` for hold-to-click, or `--button-assist` for nearby
 controls that expose bounds through Windows accessibility.
 
+In default interactive mode, Escape is checked while waiting for camera frames.
+After capture starts, a 250 ms gap between frames stops desktop input and
+releases any button this app holds. The first frame gets up to two seconds.
+Camera shutdown may still wait for a blocked USB driver call; synchronous
+diagnostic mode and native camera initialization are outside this guard.
+
 ## Quick start
 
 Requires Windows, Python 3.12, and a webcam. From the repository root in PowerShell:
