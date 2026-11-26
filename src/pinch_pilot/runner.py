@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .vision import MediaPipeHandDetector, OpenCVCamera
 
 LOGGER = logging.getLogger(__name__)
+_DEFAULT_MODEL = Path("models/hand_landmarker.task")
 
 
 def _cleanup(name: str, action: Callable[[], object]) -> None:
@@ -109,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--config", type=Path, help="AppConfig TOML/JSON; otherwise built-in defaults"
     )
-    parser.add_argument("--model", type=Path, default=Path("models/hand_landmarker.task"))
+    parser.add_argument("--model", type=Path, default=_DEFAULT_MODEL)
     parser.add_argument("--max-frames", type=int, help="Exit after N frames (hardware smoke check)")
     parser.add_argument(
         "--sensitivity",
@@ -242,7 +243,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "config": asdict(config),
                 "headless": args.headless,
                 "mode": "cursor",
-                "model": str(args.model),
+                "model": _DEFAULT_MODEL.as_posix()
+                if args.model == _DEFAULT_MODEL
+                else "custom-model",
             }
             args.profile.parent.mkdir(parents=True, exist_ok=True)
             args.profile.write_text(json.dumps(report, indent=2), encoding="utf-8")

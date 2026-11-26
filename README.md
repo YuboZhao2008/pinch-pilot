@@ -60,3 +60,6 @@ monitor, and lighting, hand orientation, and occlusion affect tracking.
 mouse interfaces. The tests cover click and scroll discrimination, calibration,
 cleanup and hardware-boundary behavior without issuing native input events.
 These checks do not measure physical gesture accuracy or response latency.
+
+Optional timing reports omit custom model paths. Review copied terminal logs for
+local file paths before sharing them.
